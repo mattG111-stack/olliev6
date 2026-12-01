@@ -90,6 +90,26 @@ class UnsafeQuery(ValueError):
     """The query was rejected before it reached the database."""
 
 
+def normalise_suburb_filters(sql: str) -> str:
+    """Generated equality filters must see the same aliases as suburb panels.
+
+    Consume complete SQL string literals first so text inside an address or
+    another value is never rewritten as a predicate.
+    """
+    from suburbs import suburb_aliases
+    literal = r"'(?:''|[^'])*'"
+    pattern = re.compile(literal + r"|\b(?P<column>(?:[a-zA-Z_]\w*\.)?suburb)\s*=\s*(?P<value>" + literal + r")", re.I)
+
+    def replace(match):
+        if not match.group('column'):
+            return match.group(0)
+        value = match.group('value')[1:-1].replace("''", "'")
+        aliases = ', '.join("'" + v.replace("'", "''") + "'" for v in suburb_aliases(value))
+        return f"lower(trim({match.group('column')})) IN ({aliases})"
+
+    return pattern.sub(replace, sql)
+
+
 def validate(sql: str) -> str:
     """Reject anything that isn't a single, read-only, allowlisted SELECT."""
     cleaned = _strip_sql_comments(sql).strip().rstrip(";").strip()
@@ -201,6 +221,11 @@ def scope_live_listings(sql: str, dialect=None) -> str:
             body = (f"SELECT * FROM {schema}.{table} WHERE import_batch_id IN "
                     f"(SELECT id FROM {schema}.import_batches WHERE batch_type = '{kind}' "
                     f"AND status = 'published'{active})")
+            if kind == 'sold':
+                from datetime import datetime
+                from zoneinfo import ZoneInfo
+                today = datetime.now(ZoneInfo('Pacific/Auckland')).date().isoformat()
+                body += f" AND (sold_date IS NULL OR sold_date <= '{today}')"
         bodies.append(f"{table} AS ({body})")
     prefix = "WITH " + ", ".join(bodies)
     if re.match(r"\s*WITH\b", sql, re.I):
@@ -211,7 +236,7 @@ def scope_live_listings(sql: str, dialect=None) -> str:
 def run(sql: str) -> str:
     """Validate then execute inside a read-only, time-limited transaction."""
     try:
-        safe = scope_live_listings(validate(sql))
+        safe = scope_live_listings(validate(normalise_suburb_filters(sql)))
     except UnsafeQuery as exc:
         return f"Query rejected: {exc}"
 

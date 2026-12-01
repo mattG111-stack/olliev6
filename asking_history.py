@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy.orm import load_only
 
 from addresses import address_key
-from models import AskingPriceObservation as O, ImportBatch, PropertyForSale as P
+from models import AskingPriceObservation as O, ImportBatch, PropertyForSale as P, PortalFinding
 from prior_price import _was_really_advertised
 
 
@@ -103,7 +103,13 @@ def histories(db, properties):
     keys = {identity(p) for p in properties} - {None}
     result = defaultdict(list)
     if keys:
-        for o in db.query(O).filter(O.identity_key.in_(keys)).order_by(O.observed_at, O.batch_id, O.id):
+        # Source review retains the original observation for audit, while
+        # excluding proven derived/ambiguous values from advertised changes.
+        from sqlalchemy import select
+        excluded = select(PortalFinding.current_num).where(
+            PortalFinding.field == 'excluded_asking_observation',
+            PortalFinding.status.in_(('review','approved')), PortalFinding.current_num.isnot(None))
+        for o in db.query(O).filter(O.identity_key.in_(keys), ~O.id.in_(excluded)).order_by(O.observed_at, O.batch_id, O.id):
             if _utc(o.observed_at) <= datetime.now(timezone.utc):
                 result[o.identity_key].append(o)
     return result

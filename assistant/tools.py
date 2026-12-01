@@ -209,6 +209,11 @@ def _pct(v) -> str | None:
     return None if v is None else f"{v * 100:+.1f}%"
 
 
+def _recorded_ask(p):
+    from prior_price import DERIVED_BASIS
+    return None if p.asking_basis == DERIVED_BASIS else p.asking_price
+
+
 def _pricing_comparison(asking, value) -> dict:
     """Separate the two denominators and retain exact inputs for explanation."""
     import math
@@ -393,13 +398,15 @@ def search_listings(
                 "id": r.id, "apex_url": f"/property/{r.id}", "address": r.address, "suburb": r.suburb,
                 "asking_price_change": r.asking_price_change,
                 "asking_change_date_basis": "Date recorded by Apex; exact seller change date unknown",
-                "pricing_comparison": _pricing_comparison(r.asking_price, r.fair_value),
-                "sale_method": r.sale_method, "deal_block_reason": r.deal_block_reason,
+                "pricing_comparison": _pricing_comparison(_recorded_ask(r), r.fair_value),
+                "sale_method": r.sale_method, "asking_basis": r.asking_basis,
+                "deal_block_reason": r.deal_block_reason,
                 "property_type": r.property_type, "title": r.type_of_title,
                 "condition": "not verified", "reason_for_price": "not verified",
                 "district": r.district, "beds": r.beds, "baths": r.baths,
                 "floor_m2": r.floor_area_m2, "land_m2": r.land_area_m2,
-                "asking": _money(r.asking_price), "our_value": _money(r.fair_value),
+                "asking": _money(_recorded_ask(r)), "estimated_working_price": _money(r.asking_price) if _recorded_ask(r) is None else None,
+                "our_value": _money(r.fair_value),
                 "buy_price": _money(r.buy_price), "margin": _pct(r.margin),
                 "cv": _money(r.cv_numeric), "confidence": r.confidence,
                 "comps_used": r.comps_used, "days_on_market": r.days_on_market,
@@ -481,8 +488,9 @@ def get_property(property_id: int) -> str:
         return json.dumps({
             "advertised_price_history": evidence(s, p),
             "id": p.id, "apex_url": f"/property/{p.id}", "address": p.address, "suburb": p.suburb,
-            "pricing_comparison": _pricing_comparison(p.asking_price, p.fair_value),
-            "sale_method": p.sale_method, "deal_block_reason": p.deal_block_reason,
+            "pricing_comparison": _pricing_comparison(_recorded_ask(p), p.fair_value),
+            "sale_method": p.sale_method, "asking_basis": p.asking_basis,
+            "deal_block_reason": p.deal_block_reason,
             "district": p.district, "property_type": p.property_type,
             "title": p.type_of_title, "zoning": p.zoning,
             "beds": p.beds, "baths": p.baths, "cars": p.cars,
@@ -493,7 +501,8 @@ def get_property(property_id: int) -> str:
             "floor_m2": p.floor_area_m2, "land_m2": p.land_area_m2,
             "year_built": p.building_age,
             "build_date_precision": "may be a decade rather than an exact year; not condition evidence",
-            "asking": _money(p.asking_price), "cv": _money(p.cv_numeric),
+            "asking": _money(_recorded_ask(p)), "estimated_working_price": _money(p.asking_price) if _recorded_ask(p) is None else None,
+            "cv": _money(p.cv_numeric),
             "our_value": _money(p.fair_value), "buy_price": _money(p.buy_price),
             "margin": _pct(p.margin), "vs_cv": _pct(p.pred_vs_cv),
             "confidence": p.confidence, "comps_used": p.comps_used,
@@ -1146,7 +1155,8 @@ def find_address(address: str, suburb: str | None = None) -> str:
     with SessionLocal() as s:
         live_b, sold_ids = _active(s, "for_sale"), sold_batch_ids(s, "Auckland")
 
-        live = _scope(s.query(PropertyForSale).filter(
+        from routers.properties import _hide_bad_data
+        live = _scope(_hide_bad_data(s.query(PropertyForSale)).filter(
             PropertyForSale.import_batch_id == live_b) if live_b else
             s.query(PropertyForSale).filter(False),
             PropertyForSale.address, PropertyForSale.suburb).limit(25).all()
@@ -1154,7 +1164,7 @@ def find_address(address: str, suburb: str | None = None) -> str:
             PropertySold.import_batch_id.in_(sold_ids)) if sold_ids else
             s.query(PropertySold).filter(False),
             PropertySold.address, PropertySold.suburb).limit(25).all()
-        portal = _scope(s.query(PortalListing), PortalListing.address,
+        portal = _scope(s.query(PortalListing).filter(PortalListing.status == 'approved'), PortalListing.address,
                         PortalListing.suburb).limit(25).all()
 
         found = list(live) + list(sold) + list(portal)
@@ -1196,7 +1206,9 @@ def find_address(address: str, suburb: str | None = None) -> str:
         # More than one suburb answers to this name. Asking is the only honest
         # move: the rows are for different houses, and merging them would
         # average two properties into one answer.
-        suburbs = sorted({(r.suburb or "").strip() for r in found if (r.suburb or "").strip()})
+        from suburbs import canonical_suburb
+        suburbs = sorted({canonical_suburb(r.suburb).casefold(): canonical_suburb(r.suburb)
+                          for r in found if (r.suburb or '').strip()}.values())
         if len(suburbs) > 1:
             return _gap(
                 need="which suburb",
@@ -1211,7 +1223,9 @@ def find_address(address: str, suburb: str | None = None) -> str:
         for r in live:
             out.setdefault("on_the_market_now", []).append({
                 "id": r.id, "address": r.address, "suburb": r.suburb,
-                "asking": _money(r.asking_price), "our_value": _money(r.fair_value),
+                "asking": _money(_recorded_ask(r)), "asking_basis": r.asking_basis,
+                "estimated_working_price": _money(r.asking_price) if _recorded_ask(r) is None else None,
+                "our_value": _money(r.fair_value),
                 "buy_price": _money(r.buy_price), "margin": _pct(r.margin),
                 "cv": _money(r.cv_numeric), "beds": r.beds, "baths": r.baths,
                 "floor_m2": r.floor_area_m2, "land_m2": r.land_area_m2,

@@ -396,20 +396,21 @@ def _row_to_scrape(p) -> dict:
     key_bedrooms, the main photo as image_1_url, the asking price as
     price_numeric.
     """
+    from prior_price import stored_price_fields
     return {
         # --- identity and place ---
         "address": p.address, "name": p.name, "suburb": p.suburb,
         "district": p.district, "region": p.region, "postcode": p.postcode,
         "latitude": p.latitude, "longitude": p.longitude,
         "_quality_origin_id": p.id,
+        "_source_review_hold_reason": (p.hold_reason if (p.hold_reason or '').startswith('Source review:') else None),
         "url": p.url, "slug_id": p.slug_id,
         # --- the listing itself ---
         "property_type": p.property_type, "type_of_title": p.type_of_title,
         "zoning": p.zoning, "land_slope_contour": p.land_slope_contour,
         "key_bedrooms": p.beds, "key_bathrooms": p.baths, "key_carspaces": p.cars,
         "key_floor_area": p.floor_area_m2, "key_land_area": p.land_area_m2,
-        "price_numeric": p.asking_price,
-        "price_display": _price_display_for(p.listing_type),
+        **stored_price_fields(p),
         # The feed's own word for how it sells, kept so a carried listing and a
         # re-priced one are classified from the same evidence as the day they
         # arrived. Without it the only surviving input is listing_type, which is
@@ -522,7 +523,8 @@ def carry_forward(db: Session, region: str, incoming: pd.DataFrame) -> pd.DataFr
 
     rows = (db.query(PropertyForSale)
             .filter(PropertyForSale.import_batch_id == prior.id,
-                    PropertyForSale.link_dead_at.is_(None))
+                    PropertyForSale.link_dead_at.is_(None),
+                    PropertyForSale.sold_seen_at.is_(None))
             .all())
     kept = [_row_to_scrape(p) for p in rows
             if not (p.slug_id and str(p.slug_id).strip() in fresh)]
@@ -1964,6 +1966,8 @@ def ingest_for_sale(
             best_net_gain=_to_float(row.get("best_net_gain")),
             deal_block_reason=_to_str(row.get("deal_block_reason")),
             asking_basis=_to_str(row.get("asking_basis")),
+            hold_reason=_to_str(row.get('_source_review_hold_reason')),
+            is_held=bool(_to_str(row.get('_source_review_hold_reason'))),
             is_underpriced=bool(row.get("is_underpriced", False)),
             is_cashflow_positive=bool(row.get("is_cashflow_positive", False)),
             is_subdividable=bool(row.get("is_subdividable", False)),

@@ -136,9 +136,13 @@ def _visible_reason(p: PropertyForSale) -> str | None:
         return f"Held at review: {p.hold_reason or 'no reason recorded'}"
     if p.link_dead_at is not None:
         return "Advertisement is gone (link check)"
+    if p.sold_seen_at is not None:
+        return "Newer sale recorded"
     ask, cv = p.asking_price, p.cv_numeric
     last = p.valuation_last_sold_value
-    if ask and ((cv and ask == cv) or (last and ask == last)):
+    known_basis = p.asking_basis and p.asking_basis != "advertised"
+    if not known_basis and ask and ((cv and abs(ask-cv) < .005*cv)
+                                    or (last and abs(ask-last) < 1.0)):
         return "Asking price is the council valuation or the last sale, to the dollar"
     if p.margin is not None and p.margin > MARGIN_MAX_PCT:
         return f"Margin of {p.margin:.0%} is above the believable ceiling"
@@ -271,12 +275,14 @@ def _aware(d: datetime) -> datetime:
     return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
 
 
-def build(db: Session, region: str = "Auckland") -> bytes:
+def build(db: Session, region: str = "Auckland", *, batch_id: int | None = None,
+          preview: bool = False) -> bytes:
     """The workbook, as bytes."""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    batch = (db.query(ImportBatch)
+    batch = (db.query(ImportBatch).filter(ImportBatch.id == batch_id).first()
+             if batch_id is not None else None) if preview else (db.query(ImportBatch)
              .filter(ImportBatch.batch_type == BatchType.FOR_SALE.value,
                      ImportBatch.region == region,
                      ImportBatch.is_active.is_(True))
@@ -285,7 +291,7 @@ def build(db: Session, region: str = "Auckland") -> bytes:
     from sqlalchemy.orm import load_only
     # Export only scalar fields used below; never fetch source blobs/galleries.
     mapped = {c.key for c in inspect(PropertyForSale).column_attrs}
-    needed = {attr for _, attr in COLUMNS} | {"valuation_last_sold_value"}
+    needed = {attr for _, attr in COLUMNS} | {"valuation_last_sold_value", "asking_basis", "sold_seen_at"}
     columns = [getattr(PropertyForSale, k) for k in sorted(needed & mapped)]
     rows: list[PropertyForSale] = []
     if batch is not None:
