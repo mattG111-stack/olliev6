@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session
 
 from ingest import _to_float, _to_int, _to_str
 from models import BatchType, ImportBatch, PropertyForSale, PropertyRent, PropertySold
-from prior_price import DERIVED_BASIS, GUIDE_BASIS
+from prior_price import DERIVED_BASIS, GUIDE_BASIS, stored_price_fields
 from pricing.cashflow import RentRates
 from pricing.comps import SoldDataset
 from pricing.pipeline import run as run_pipeline
@@ -47,7 +47,10 @@ def _row_to_input(p: PropertyForSale) -> dict:
         "zoning": p.zoning,
         "key_bedrooms": p.beds, "key_bathrooms": p.baths, "key_carspaces": p.cars,
         "key_floor_area": p.floor_area_m2, "key_land_area": p.land_area_m2,
-        "price_numeric": p.asking_price, "price_display": _price_display_for(p.listing_type),
+        # A stored working estimate is not a newly advertised price. Rebuild it
+        # from the retained source anchor, rather than laundering it through
+        # the fixed-price branch on the second pricing run.
+        **stored_price_fields(p),
         # The feed's own word for how it sells, which is what decides whether
         # this listing is allowed an asking price at all. Rebuilding the price
         # text from listing_type (above) re-derives the CONCLUSION from itself,

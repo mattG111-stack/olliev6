@@ -1485,7 +1485,8 @@ def export_for_sale_xlsx(
 
     from audit_export import build
 
-    data = build(db, region)
+    data = build(db, region, batch_id=_active_batch(db, "for_sale", region),
+                 preview=_PREVIEW.get())
     stamp = datetime.now(timezone.utc).strftime("%d-%m-%Y")
     return Response(
         content=data,

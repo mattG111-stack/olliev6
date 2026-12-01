@@ -549,6 +549,11 @@ def publish_release(db: Session, region: str = "Auckland", *, commit: bool = Tru
                 detail=(f"{staged.filename} went live — {staged.rows_inserted or 0:,} "
                         f"{bt.replace('_', '-')} listings, replacing the previous load"))
         published.append({"batch_type": bt, "batch_id": staged.id})
+    # Local reconciliation is part of publication even when network collection
+    # is disabled. It uses only approved sold batches and never deletes rows.
+    if published:
+        from sold_sweep import sweep
+        sweep(db, region=region)
     if commit:
         db.commit()
     else:

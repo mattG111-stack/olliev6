@@ -71,6 +71,19 @@ ADVERTISED_BASIS = "advertised"
 GUIDE_BASIS = "enquiries over"
 
 
+def stored_price_fields(p) -> dict:
+    """Reconstruct a stored price without turning a model output into a fact."""
+    basis = p.asking_basis
+    if basis and basis not in (ADVERTISED_BASIS, GUIDE_BASIS):
+        return {"price_numeric": None, "price_display": "by negotiation"}
+    if basis == GUIDE_BASIS:
+        return {"price_numeric": p.asking_price,
+                "price_display": f"Enquiries over ${p.asking_price:,.0f}" if p.asking_price else "Enquiries over"}
+    return {"price_numeric": p.asking_price,
+            "price_display": {"auction": "auction", "tender": "tender",
+                              "negotiation": "negotiation"}.get(p.listing_type or '', '')}
+
+
 def derived_asking(prior: float | None) -> float | None:
     """The working price for a listing whose vendor has withdrawn theirs.
 

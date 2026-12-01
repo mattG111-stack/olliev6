@@ -396,6 +396,7 @@ def _row_to_scrape(p) -> dict:
     key_bedrooms, the main photo as image_1_url, the asking price as
     price_numeric.
     """
+    from prior_price import stored_price_fields
     return {
         # --- identity and place ---
         "address": p.address, "name": p.name, "suburb": p.suburb,
@@ -408,8 +409,7 @@ def _row_to_scrape(p) -> dict:
         "zoning": p.zoning, "land_slope_contour": p.land_slope_contour,
         "key_bedrooms": p.beds, "key_bathrooms": p.baths, "key_carspaces": p.cars,
         "key_floor_area": p.floor_area_m2, "key_land_area": p.land_area_m2,
-        "price_numeric": p.asking_price,
-        "price_display": _price_display_for(p.listing_type),
+        **stored_price_fields(p),
         # The feed's own word for how it sells, kept so a carried listing and a
         # re-priced one are classified from the same evidence as the day they
         # arrived. Without it the only surviving input is listing_type, which is

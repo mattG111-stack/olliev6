@@ -40,7 +40,8 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from addresses import address_key
-from ingest import as_utc, canonical_sale_date, sold_batch_ids
+from ingest import as_utc, canonical_sale_date
+from publication_scope import approved_sold_batch_ids
 from models import BatchType, ImportBatch, PropertyForSale, PropertySold
 
 # How far back a sale can be and still retire a listing that has no first-seen
@@ -72,17 +73,23 @@ def _sales_by_property(db: Session, region: str) -> dict[str, list[str]]:
     different places and a slug that matches across them is luck; a street
     address is what both of them are actually about.
     """
-    ids = sold_batch_ids(db, region)
+    ids = approved_sold_batch_ids(db, region)
     if not ids:
         return {}
     out: dict[str, list[str]] = {}
-    for address, suburb, sold_date in db.query(
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo('Pacific/Auckland')).date().isoformat()
+    for address, suburb, sold_date, status in db.query(
             PropertySold.address, PropertySold.suburb,
-            PropertySold.sold_date).filter(
+            PropertySold.sold_date, PropertySold.sale_status).filter(
             PropertySold.import_batch_id.in_(ids)).all():
         key = address_key(address, suburb)
         when = canonical_sale_date(sold_date)
-        if key and when:
+        # A reported but unverified transaction is a review item, not proof
+        # that a customer can no longer buy this exact property.
+        if status and status not in ('sold', 'reported_sold_settled', 'reported_sold_unsettled'):
+            continue
+        if key and when and when <= today:
             out.setdefault(key, []).append(when)
     return out
 
@@ -118,6 +125,9 @@ def sweep(db: Session, region: str = "Auckland") -> dict:
             out["no_sale"] += 1
             continue
 
+        # A fresh advertisement after an earlier sale can be a resale. Prefer
+        # the source's latest observation over the first time we indexed it.
+        latest = canonical_sale_date(p.last_updated)
         seen = as_utc(p.first_seen_at)
         if seen is not None:
             # A sale newer than the day we first advertised it. The grace window
@@ -127,7 +137,7 @@ def sweep(db: Session, region: str = "Auckland") -> dict:
         else:
             floor = cutoff
 
-        hit = max((w for w in when_list if w >= floor), default=None)
+        hit = max((w for w in when_list if w >= floor and (not latest or w >= latest)), default=None)
         if hit is None:
             out["too_old"] += 1
             continue
