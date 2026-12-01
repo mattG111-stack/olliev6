@@ -166,3 +166,35 @@ def test_source_price_review_does_not_restore_a_stale_amount_or_compound_a_guess
     assert 'asking_price' not in correction
     p.asking_price=649000
     assert price_correction(p,raw) is None
+
+
+def test_sold_reconciliation_does_not_load_large_listing_blobs(db_session):
+    from sqlalchemy import event
+    db=db_session; b=batch(db); sb=batch(db,'sold'); now=datetime.now(timezone.utc)
+    listing(db,b,first_seen_at=now-timedelta(days=20),key_facts='large retained source')
+    db.add(S(import_batch_id=sb.id,address='1 Test Road',suburb='Manly',
+             sold_date=str((now-timedelta(days=2)).date()),sale_status='reported_sold_settled'))
+    db.commit();db.expunge_all();queries=[]
+    def capture(conn,cursor,statement,parameters,context,executemany):queries.append(statement)
+    event.listen(db.bind,'before_cursor_execute',capture)
+    try:assert sweep(db)['matched']==1
+    finally:event.remove(db.bind,'before_cursor_execute',capture)
+    reads=[q for q in queries if 'SELECT' in q and 'FROM properties_for_sale' in q]
+    assert len(reads)==1
+    assert all('key_facts' not in q and 'image_urls' not in q for q in reads)
+
+
+def test_weekly_carry_keeps_review_holds_and_does_not_resurrect_sold_rows(db_session):
+    from ingest import ingest_for_sale
+    from tests.test_the_link_check_gets_round_the_book import _sold,_for_sale
+    db=db_session
+    first=ingest_for_sale(db,_for_sale(['old','sold']),_sold(),'first.csv',publish=True,fill_missing=False)
+    held=db.query(P).filter(P.import_batch_id==first.batch_id,P.slug_id=='old').one()
+    held.is_held=True;held.hold_reason='Source review: Advertised price provenance unverified'
+    sold=db.query(P).filter(P.import_batch_id==first.batch_id,P.slug_id=='sold').one()
+    sold.sold_seen_at=datetime.now(timezone.utc);db.commit()
+    second=ingest_for_sale(db,_for_sale(['fresh']),_sold(),'second.csv',publish=False,fill_missing=False)
+    rows=db.query(P).filter(P.import_batch_id==second.batch_id).all()
+    assert {p.slug_id for p in rows}=={'old','fresh'}
+    kept=next(p for p in rows if p.slug_id=='old')
+    assert kept.is_held and kept.hold_reason==held.hold_reason

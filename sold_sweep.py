@@ -37,7 +37,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from addresses import address_key
 from ingest import as_utc, canonical_sale_date
@@ -112,7 +112,10 @@ def sweep(db: Session, region: str = "Auckland") -> dict:
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=RECENT_SALE_DAYS)).date().isoformat()
 
-    rows = (db.query(PropertyForSale)
+    rows = (db.query(PropertyForSale).options(load_only(
+                PropertyForSale.id, PropertyForSale.address, PropertyForSale.suburb,
+                PropertyForSale.first_seen_at, PropertyForSale.last_updated,
+                PropertyForSale.sold_seen_at, PropertyForSale.sold_record_date))
             .filter(PropertyForSale.import_batch_id == batch.id).all())
     for p in rows:
         out["checked"] += 1
