@@ -102,3 +102,26 @@ def test_a_correct_guide_is_not_hidden_by_a_fixed_price_margin_test():
     assert not _below_margin(p)
     p.asking_basis='advertised';p.listing_type='fixed'
     assert _below_margin(p)
+
+def test_legacy_guide_cannot_be_borrowed_as_a_previous_fixed_price(db_session):
+    from prior_price import carry_forward_prices
+    db=db_session
+    old_batch=ImportBatch(batch_type='for_sale',region='Auckland',status='published',is_active=True,filename='old');new_batch=ImportBatch(batch_type='for_sale',region='Auckland',status='staged',is_active=False,filename='new');db.add_all([old_batch,new_batch]);db.flush()
+    old=P(import_batch_id=old_batch.id,address='35A Lammermoor Drive',suburb='Saint Heliers',url='https://example.com/guide',asking_price=4700000,asking_basis='advertised',listing_type='fixed',sale_method='asking price',cv_numeric=6000000)
+    new=P(import_batch_id=new_batch.id,address=old.address,suburb=old.suburb,asking_price=None,listing_type='negotiation',sale_method='by negotiation',cv_numeric=6000000)
+    db.add_all([old,new]);db.flush();db.add(F(property_id=old.id,batch_id=old_batch.id,source='hougarden',field='import_record',kind='fact',status='approved',extra_json=json.dumps({'original':{'address':old.address,'suburb':old.suburb,'url':old.url,'price_display':'Enquiries Over $5M','price_numeric':5000000,'sale_method':'asking price'}})));db.commit()
+    assert carry_forward_prices(db,new_batch.id)==0
+    assert new.prior_asking_price is None
+
+def test_history_capture_does_not_load_listing_type_once_per_house(db_session):
+    from sqlalchemy import event
+    from asking_history import record_batch
+    db=db_session;b=ImportBatch(batch_type='for_sale',region='Auckland',status='published',is_active=True,filename='history');db.add(b);db.flush();bid=b.id
+    for i in range(8):db.add(P(import_batch_id=bid,address=f'{i+1} Test Road',suburb='Massey',url=f'https://example.com/{i}',asking_price=900000,asking_basis='advertised',listing_type='fixed',sale_method='fixed price',cv_numeric=800000,is_held=False))
+    db.commit();db.expunge_all();statements=[]
+    def capture(conn,cursor,statement,parameters,context,executemany):
+        if statement.lstrip().upper().startswith('SELECT')and 'FROM properties_for_sale' in statement:statements.append(statement)
+    event.listen(db.get_bind(),'before_cursor_execute',capture)
+    try:assert record_batch(db,bid)==8
+    finally:event.remove(db.get_bind(),'before_cursor_execute',capture)
+    assert len(statements)==1

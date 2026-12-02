@@ -209,11 +209,23 @@ def carry_forward_prices(db: Session, batch_id: int, region: str = "Auckland") -
     for prev in earlier:
         if not still:
             break
-        for old in (db.query(PropertyForSale)
+        candidates = [old for old in (db.query(PropertyForSale)
                     .filter(PropertyForSale.import_batch_id == prev.id,
-                            PropertyForSale.asking_price.isnot(None))):
+                            PropertyForSale.asking_price.isnot(None)))
+                      if address_key(old.address, old.suburb) in still and _was_really_advertised(old)]
+        # Read retained evidence in one batch, rather than trusting a legacy
+        # classification or issuing one source lookup per candidate.
+        from models import PortalFinding
+        import json
+        originals = {}
+        if candidates:
+            for pid, extra in db.query(PortalFinding.property_id, PortalFinding.extra_json).filter(
+                    PortalFinding.property_id.in_([p.id for p in candidates]),
+                    PortalFinding.field == 'import_record', PortalFinding.status == 'approved').order_by(PortalFinding.id.desc()):
+                originals.setdefault(pid, json.loads(extra or '{}').get('original', {}))
+        for old in candidates:
             k = address_key(old.address, old.suburb)
-            if k not in still or not _was_really_advertised(old):
+            if k not in still or not _source_allows_anchor(old, originals.get(old.id)):
                 continue
             when = prev.created_at or old.created_at
             for p in still.pop(k):
@@ -222,3 +234,17 @@ def carry_forward_prices(db: Session, batch_id: int, region: str = "Auckland") -
                 filled += 1
     db.commit()
     return filled
+
+
+def _source_allows_anchor(old, raw):
+    if raw is None:
+        return True  # Older imports without retained snapshots keep their existing rules.
+    from ingest import _detect_listing_type
+    try:
+        offered = float(raw.get('price_numeric') or 0)
+    except (ValueError, TypeError):
+        return False
+    return bool(raw.get('url') == old.url and
+        address_key(raw.get('address'), raw.get('suburb')) == address_key(old.address, old.suburb) and
+        _detect_listing_type(raw.get('price_display'), offered, raw.get('sale_method')) == 'fixed' and
+        offered > 0 and abs(offered - old.asking_price) < 1)
