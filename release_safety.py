@@ -71,6 +71,13 @@ def validate_release(db, region):
     if sold and db.query(IngestJob.id).filter(IngestJob.batch_id == sold.id,
             IngestJob.status.in_(('pending','running','paused'))).first():
         raise ValueError('Sold data is still processing; wait before approving it.')
+    if sold:
+        from models import PropertySold
+        from periods import future_sale
+        for status, day in db.query(PropertySold.sale_status, PropertySold.sold_date).filter(
+                PropertySold.import_batch_id == sold.id):
+            if status in ('reported_sold_unverified', 'duplicate') or future_sale(day):
+                raise ValueError('Sold data contains unverified, duplicate or future transactions; verify or exclude these records before publishing.')
     batch=_staged_batch(db,'for_sale',region)
     if batch is None:
         return
@@ -91,6 +98,8 @@ def validate_release(db, region):
         raise ValueError('Run pricing on this batch before publishing. Older runs need one fresh validation run.')
     if payload['review_fingerprint']!=pricing_fingerprint(db,batch.id):
         raise ValueError('Pricing inputs or results changed. Run pricing again before publishing.')
+    from source_review import hold_source_price_conflicts
+    hold_source_price_conflicts(db, batch.id)
     import math
     for p in db.query(PropertyForSale).filter_by(import_batch_id=batch.id):
         reason = _hold_reason(p)

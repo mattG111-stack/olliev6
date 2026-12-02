@@ -161,6 +161,10 @@ def _was_really_advertised(p: PropertyForSale) -> bool:
         return False
     if p.asking_basis and p.asking_basis != ADVERTISED_BASIS:
         return False                       # already derived; do not derive twice
+    from ingest import _GUIDE_METHOD, _SALE_METHOD
+    method = str(getattr(p, 'sale_method', None) or '').strip().lower()
+    if getattr(p, 'listing_type', None) == 'guide' or method in _GUIDE_METHOD or method in _SALE_METHOD:
+        return False
     return not is_placeholder_price(p.asking_price, p.cv_numeric,
                                     p.valuation_last_sold_value)
 

@@ -547,6 +547,17 @@ def _dedupe_by_slug(df: pd.DataFrame, *, keep_repeat_sales: bool = False) -> tup
 
     Returns the de-duped frame plus a count of rows dropped.
     """
+    if keep_repeat_sales:
+        seen, keep = set(), []
+        for pos in range(len(df) - 1, -1, -1):
+            r = df.iloc[pos]
+            identity = sale_identity(r.get('slug_id'), r.get('address'),
+                                     r.get('suburb'), r.get('sold_listing_date'))
+            if identity is None or identity not in seen:
+                keep.append(pos)
+                if identity is not None:
+                    seen.add(identity)
+        return df.iloc[sorted(keep)].copy(), len(df) - len(keep)
     if "slug_id" not in df.columns:
         return df, 0
     before = len(df)
@@ -684,7 +695,8 @@ _GUIDE_PHRASES = (
 _GUIDE_METHOD = frozenset({
     "enquiries over", "enquiries over $", "offers over", "offers above",
     "buyer enquiry over", "buyer budget over", "negotiable from",
-    "in excess of", "from",
+    "in excess of", "from", "eoi over", "interest over", "interest above",
+    "buyer interest over", "expressions of interest over",
 })
 
 
@@ -1084,6 +1096,11 @@ def canonical_sale_date(v, *, month_first: bool = False) -> str | None:
     s = _to_str(v)
     if not s:
         return None
+    if _ISO_ISH.match(s):
+        try:
+            return datetime.fromisoformat(s.replace('Z', '+00:00')).date().isoformat()
+        except ValueError:
+            pass
     # Year-first values are unambiguous, and passing dayfirst for them makes
     # pandas warn on every row — which on a 14,000-row file is 14,000 warnings
     # in the deploy log.
@@ -1192,14 +1209,22 @@ def sale_identity(slug_id, address, suburb, sold_date) -> tuple[str, str] | None
     sales moves every number on the site and shows up as nothing worse than
     "not many comps".
 
-    Falls back to the address, which identifies a property perfectly well.
+    Prefer an exact numbered address and suburb across portals. Generic lot
+    labels fall back to the source ID rather than merging unrelated properties.
     Returns None when there is neither a slug nor an address: a row we cannot
     identify cannot be shown to be a duplicate of anything, and keeping a
     possible double is better than dropping a real sale — a duplicate drags the
     median toward one number, a missing sale removes evidence entirely.
     """
     slug = str(slug_id or "").strip()
-    who = slug or (address_key(address, suburb) or "")
+    exact = address_key(address, suburb) if address and suburb else None
+    street = exact.split('|')[0] if exact else ''
+    # Portal IDs differ between sources and can be reused for another unit.
+    # Generic development labels still need their source ID to distinguish lots.
+    numbered_street = (re.match(r'^(?:(?:lot|unit|flat)\s+)?\d', street)
+        and len(street.split()) >= 2
+        and not re.fullmatch(r'(?:lot|stage|unit|section|plot)\s+\S+', street))
+    who = ('address:' + exact) if numbered_street else (slug or exact or '')
     if not who:
         return None
     return (who, canonical_sale_date(sold_date) or "")
@@ -1731,6 +1756,15 @@ def ingest_for_sale(
     # the pricing run takes.
     _now = datetime.now(timezone.utc)
     _reuse = carry_forward_enrichment(db, region, for_sale_df)
+    # An exact single-lot freehold description can supply a blank land field.
+    # The upload snapshot above retains the original description and blank.
+    from data_quality import retained_gap_facts
+    from types import SimpleNamespace
+    for idx, raw in for_sale_df.iterrows():
+        facts = retained_gap_facts(SimpleNamespace(**_common_property_payload(raw.to_dict(), region=region)))
+        for field, evidence in facts.items():
+            column = {'land_area_m2': 'key_land_area', 'zoning': 'zoning'}[field]
+            for_sale_df.at[idx, column] = evidence['value']
     if _reuse["matched"]:
         print(f"  [ingest] reused council records for {_reuse['matched']:,} "
               f"listing(s) — {_reuse['cells']:,} field(s) filled, no lookup needed")

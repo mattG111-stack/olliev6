@@ -215,7 +215,9 @@ def _sold_df(db: Session, region: str, *, published_only: bool = False) -> pd.Da
             PropertySold.sale_price, PropertySold.cv_numeric,
             PropertySold.land_value_numeric, PropertySold.type_of_title,
             PropertySold.sold_date, PropertySold.days_on_market)
-         .filter(PropertySold.import_batch_id.in_(batch_ids))
+         .filter(PropertySold.import_batch_id.in_(batch_ids),
+                 (PropertySold.sale_status.is_(None)) |
+                 (~PropertySold.sale_status.in_(['reported_sold_unverified', 'duplicate'])))
          .yield_per(5_000))
     records = q
     if published_only:
