@@ -89,3 +89,9 @@ def test_source_repair_includes_legacy_guide_not_only_fixed_sources():
     changes=price_correction(p,{'price_numeric':595000,'price_display':'Buyer Interest Over $595,000','sale_method':'eoi over'})
     assert changes['asking_price']==595000 and changes['asking_basis']==GUIDE_BASIS
     assert changes['is_held'] and not changes['is_underpriced'] and changes['margin']is None
+
+def test_missing_raw_ids_never_merge_unidentified_lots():
+    df=pd.DataFrame([{'slug_id':float('nan'),'address':addr,'suburb':'Pakuranga','sold_listing_date':'2026-08-04'}for addr in ['Lot 5','Lot 6','Lot 5']])
+    kept,dropped=_dedupe_by_slug(df,keep_repeat_sales=True)
+    assert len(kept)==3 and dropped==0
+    assert sale_identity(pd.NA,pd.NA,'Pakuranga','2026-08-04')is None

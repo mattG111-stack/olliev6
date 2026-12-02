@@ -57,7 +57,7 @@ jobs:
           tests/test_publication_boundaries.py tests/test_asking_history.py tests/test_all_suburb_trends.py
           tests/test_live_statistics_consistency.py tests/test_durable_auth_sessions.py tests/test_suburb_median_endpoint.py tests/test_saved_workflows.py tests/test_notification_privacy.py
           tests/test_sold_acceptance.py tests/test_daily_pricing.py
-          tests/test_scraped_price_paths.py tests/test_a_guide_price_is_a_real_number.py
+          tests/test_scraped_price_paths.py tests/test_a_guide_price_is_a_real_number.py tests/test_source_data_guards_dec3.py
           tests/test_durable_schedule.py tests/test_collection_storage.py
           tests/test_direct_collector.py tests/test_public_adapters.py
           tests/test_collection_pagination.py tests/test_new_listings.py
