@@ -1216,7 +1216,15 @@ def sale_identity(slug_id, address, suburb, sold_date) -> tuple[str, str] | None
     possible double is better than dropping a real sale — a duplicate drags the
     median toward one number, a missing sale removes evidence entirely.
     """
-    slug = str(slug_id or "").strip()
+    def identity_text(value):
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return _to_str(value)
+    slug = identity_text(slug_id) or ''
+    address, suburb = identity_text(address), identity_text(suburb)
     exact = address_key(address, suburb) if address and suburb else None
     street = exact.split('|')[0] if exact else ''
     # Portal IDs differ between sources and can be reused for another unit.
@@ -1224,7 +1232,7 @@ def sale_identity(slug_id, address, suburb, sold_date) -> tuple[str, str] | None
     numbered_street = (re.match(r'^(?:(?:lot|unit|flat)\s+)?\d', street)
         and len(street.split()) >= 2
         and not re.fullmatch(r'(?:lot|stage|unit|section|plot)\s+\S+', street))
-    who = ('address:' + exact) if numbered_street else (slug or exact or '')
+    who = ('address:' + exact) if numbered_street else slug
     if not who:
         return None
     return (who, canonical_sale_date(sold_date) or "")

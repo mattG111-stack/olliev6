@@ -132,6 +132,9 @@ def _below_margin(p: PropertyForSale) -> bool:
     fv, ask = p.fair_value, p.asking_price
     if fv is None:
         return True
+    from prior_price import GUIDE_BASIS
+    if getattr(p, 'asking_basis', None) == GUIDE_BASIS or getattr(p, 'listing_type', None) == 'guide':
+        return False  # A floor is not a purchase price to measure a margin against.
     if ask is None:
         return False
     return (fv - ask) < MARGIN_MIN_DOLLARS
