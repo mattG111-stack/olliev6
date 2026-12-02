@@ -95,3 +95,10 @@ def test_missing_raw_ids_never_merge_unidentified_lots():
     kept,dropped=_dedupe_by_slug(df,keep_repeat_sales=True)
     assert len(kept)==3 and dropped==0
     assert sale_identity(pd.NA,pd.NA,'Pakuranga','2026-08-04')is None
+
+def test_a_correct_guide_is_not_hidden_by_a_fixed_price_margin_test():
+    from release import _below_margin
+    p=SimpleNamespace(asking_price=595000,fair_value=593480,asking_basis=GUIDE_BASIS,listing_type='guide')
+    assert not _below_margin(p)
+    p.asking_basis='advertised';p.listing_type='fixed'
+    assert _below_margin(p)
