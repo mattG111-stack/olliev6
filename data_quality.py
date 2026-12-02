@@ -39,6 +39,7 @@ def clean(value):
 def snapshot(row, filename):
     fields = set(FACTS.values()) | {'address','suburb','district','region','url','slug_id',
         'price_display','price_numeric','sale_method','property_valuation_numeric',
+        'estate_description',
         'property_valuation_low_numeric','property_valuation_high_numeric',
         'last_updated','listing_date','image_count','property_valuation_date'}
     return json.dumps({'filename': filename, 'captured_at': datetime.now(timezone.utc).isoformat(),
@@ -178,3 +179,28 @@ def provenance(p, findings=()):
     for item in source_disagreements(p):
         lines.append(f"{item['field']}: stored {item['ours']} / CoreLogic {item['theirs']} · source date {getattr(p,'pv_checked_at',None) or 'not retained'}")
     return ' | '.join(lines) or 'Original field provenance not retained on this older record'
+
+
+def retained_gap_facts(p):
+    """Recover blanks only from exact-address records or a complete freehold lot."""
+    from addresses import address_key
+    from development_evidence import issue as parcel_issue
+    out = {}
+    core = core_record(p)
+    ours = address_key(getattr(p, 'address', None), getattr(p, 'suburb', None))
+    exact = bool(core.get('canonical_address') and core.get('suburb') and ours ==
+                 address_key(core['canonical_address'], core['suburb']))
+    if exact and not getattr(p, 'zoning', None):
+        zone = core.get('zoning')
+        if isinstance(zone, str) and zone.strip().lower() not in ('', 'unknown', 'n/a', 'none', 'null'):
+            out['zoning'] = {'value': zone.strip(), 'source': 'retained_corelogic'}
+    if not getattr(p, 'land_area_m2', None) and not getattr(p, 'land_area_flag', None):
+        # Fractional interests and multiple parcels must never become unit land.
+        estate = str(getattr(p, 'estate_description', None) or '').strip()
+        title = str(getattr(p, 'type_of_title', None) or '').strip().casefold()
+        match = re.fullmatch(r'FSIM,\s*1/1,\s*LOT\s+\d+[A-Z]?\s+(?:DEPOSITED PLAN|DP)\s+\d+,\s*([\d,.]+)\s*(m2|m²)', estate, re.I)
+        if title == 'freehold' and match:
+            area = number(match.group(1).replace(',', ''))
+            if area and area > 0 and not parcel_issue(getattr(p,'address',None), area, getattr(p,'cv_numeric',None)):
+                out['land_area_m2'] = {'value': area, 'source': 'retained_estate'}
+    return out
