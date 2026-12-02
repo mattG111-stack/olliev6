@@ -65,7 +65,7 @@ def record_batch(db, batch_id):
     # baseline must not load those for the entire book during API startup.
     query = db.query(P).options(load_only(P.id, P.address, P.suburb, P.region,
         P.asking_price, P.asking_basis, P.cv_numeric, P.valuation_last_sold_value,
-        P.sale_method, P.url)).filter(P.import_batch_id == batch_id, P.is_held.is_(False))
+        P.sale_method, P.listing_type, P.url)).filter(P.import_batch_id == batch_id, P.is_held.is_(False))
     for p in query:
         key = identity(p)
         if key:
