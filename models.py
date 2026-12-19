@@ -19,6 +19,28 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from db import Base
 
 
+class DevelopmentCheck(Base):
+    """On-demand evidence, independent of weekly listing replacement/deletion."""
+    __tablename__ = "development_checks"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    identity_key: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    address: Mapped[str] = mapped_column(Text, nullable=False)
+    suburb: Mapped[str] = mapped_column(Text, nullable=False)
+    latitude: Mapped[float] = mapped_column(Float, nullable=False)
+    longitude: Mapped[float] = mapped_column(Float, nullable=False)
+    parcel_id: Mapped[str | None] = mapped_column(String(100))
+    min_lat: Mapped[float | None] = mapped_column(Float)
+    max_lat: Mapped[float | None] = mapped_column(Float)
+    min_lng: Mapped[float | None] = mapped_column(Float)
+    max_lng: Mapped[float | None] = mapped_column(Float)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    retain_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    payload_json: Mapped[str | None] = mapped_column(Text)
+    error_code: Mapped[str | None] = mapped_column(String(60))
+
+
 class PortalCollectionRun(Base):
     """Durable audit of one bounded collection attempt, never a publish action."""
     __tablename__ = 'portal_collection_runs'
