@@ -15,7 +15,7 @@ from db import SessionLocal, engine
 from routers import (activity, admin_metrics, admin_upload, assistant, auth,
                       billing, bugs, customer_intel, dashboards, geo, maps,
                       offmarket, preferences, promoters, properties, release,
-                      wishlists)
+                      wishlists, development)
 from models import User
 import media
 from security import ensure_seed_admin, require_active
@@ -259,6 +259,7 @@ app.include_router(activity.router)
 app.include_router(release.router)
 app.include_router(billing.router)
 app.include_router(geo.router, dependencies=PAYWALL)
+app.include_router(development.router, dependencies=PAYWALL)
 app.include_router(offmarket.router, dependencies=PAYWALL)
 app.include_router(wishlists.router, dependencies=PAYWALL)
 # What each customer is hunting. Behind the paywall like the rest of the
