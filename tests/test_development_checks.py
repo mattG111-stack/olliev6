@@ -132,3 +132,24 @@ def test_http_requires_login_for_saved_and_purchase(db_session):
     client=TestClient(app)
     assert client.get('/api/development/1').status_code==401
     assert client.post('/api/development/1/check').status_code==401
+
+
+def test_migration_roundtrip_and_bootstrap_preserve_listings(db_session):
+    import importlib.util
+    from pathlib import Path
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import inspect
+    p=listing(db_session);pid=p.id
+    path=next((Path(__file__).parents[1]/'alembic/versions').glob('e0f1a2b3c4d5*'))
+    spec=importlib.util.spec_from_file_location('development_migration',path)
+    migration=importlib.util.module_from_spec(spec);spec.loader.exec_module(migration)
+    with db_session.get_bind().begin()as conn:
+        DevelopmentCheck.__table__.drop(conn)
+        with Operations.context(MigrationContext.configure(conn)):
+            migration.upgrade();migration.upgrade()
+            assert 'development_checks'in inspect(conn).get_table_names()
+            assert db_session.get(P,pid)is not None
+            migration.downgrade()
+            assert 'properties_for_sale'in inspect(conn).get_table_names()
+            migration.upgrade()
