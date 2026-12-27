@@ -854,6 +854,9 @@ class MonthPoint(BaseModel):
     median_days: float | None = None
     sale_vs_cv: float | None = None       # median (sale / CV) − 1
     median_price: float | None = None
+    window_start: str | None = None
+    window_end: str | None = None
+    pooled_sales: int = 0
 
 
 # Bedroom counts are banded 1..6, where 6 means "6 or more". Above six the sales
@@ -985,6 +988,9 @@ def _month_series(by_month: dict, months: list[str], *, min_sales: int = 1,
         out.append(MonthPoint(
             month=per,
             sales=len(this_month),
+            window_start=months[max(0, i - span + 1)],
+            window_end=per,
+            pooled_sales=len(got),
             median_days=_median([r.days_on_market for r in got
                                  if r.days_on_market and r.days_on_market > 0]) if enough else None,
             sale_vs_cv=(m_svc - 1.0) if m_svc else None,
