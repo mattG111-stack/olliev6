@@ -119,3 +119,18 @@ def test_all_map_window_includes_more_than_ten_years(db_session):
         response=client.get('/api/properties/map?dataset=sold&suburb=Riverhead&sold_months=0',headers={'Authorization':'Bearer '+token})
     assert response.status_code==200,response.text
     assert response.json()['count']==2
+
+
+def test_same_day_snapshots_keep_stable_publication_order(db_session):
+    db=db_session
+    first=batch(db,'for_sale'); first.status='archived'; first.is_active=False
+    second=batch(db,'for_sale')
+    for b in (first,second):
+        b.published_at=datetime(2026,12,25,21,0,tzinfo=timezone.utc)
+        db.add(P(import_batch_id=b.id,region='Auckland',suburb='Riverhead',address='Same day',
+                 property_type='House',floor_area_m2=100,asking_price=800000,asking_basis='advertised',
+                 fair_value=1200000,is_held=False))
+    db.commit()
+    result=suburb_trend('Riverhead','Auckland',None,db)
+    assert [p.batch_id for p in result.points]==[first.id,second.id]
+    assert [p.batch_date for p in result.points]==['2026-12-26','2026-12-26']

@@ -911,7 +911,7 @@ def suburb_trend(
         PropertyForSale.import_batch_id.in_(batch_ids),
         PropertyForSale.suburb.in_(spellings))).all()
     want = ptype.strip().lower() if isinstance(ptype, str) and ptype.strip() else None
-    dates = {bid: _nz_snapshot_date(published or created) for bid, created, published in
+    dates = {bid: published or created for bid, created, published in
         db.query(ImportBatch.id, ImportBatch.created_at, ImportBatch.published_at).filter(
         ImportBatch.id.in_(batch_ids)).all()}
     per_batch: dict[int, dict] = {}
@@ -936,13 +936,13 @@ def suburb_trend(
             batch_id=bid,
             # created_at arrives as a datetime on Postgres and a string on
             # SQLite; take the date either way rather than assuming one.
-            batch_date=(_iso_date(b["date"]) or ""),
+            batch_date=(_nz_snapshot_date(b["date"]) or ""),
             median_asking=_med(b["asking"]),
             median_market_value=_med(b["market"]),
             listing_count=b["n"],
             asking_count=len(b["asking"]), valued_count=len(b["market"]),
         )
-        for bid, b in sorted(per_batch.items(), key=lambda kv: str(kv[1]["date"]))
+        for bid, b in sorted(per_batch.items(), key=lambda kv: (str(kv[1]["date"]), kv[0]))
     ]
 
     # The scraped trend payloads occasionally carry a corrupted month — e.g. a
