@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import json
 import statistics
-from datetime import date
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from fastapi import APIRouter, Depends, Query
@@ -25,7 +26,7 @@ from pricing.glm import canonical_type
 # The one definition of "the vendor actually named this price" — imported rather
 # than spelled out, so renaming the basis cannot leave a string literal behind in
 # SQL that silently matches nothing and quietly empties this panel.
-from prior_price import ADVERTISED_BASIS
+from prior_price import ADVERTISED_BASIS, is_placeholder_price
 from security import current_user
 from pricing.conversion import conversion_opportunities
 from pricing.valueadd import by_district
@@ -67,11 +68,10 @@ _CLEAN_FS_SQL = str(_hide_bad_data(select(PropertyForSale.id)).whereclause.compi
 # from a vendor putting their price up — except that no vendor did anything.
 # The 501% headlines were the first two; a screenful of +3% to +11% is this one.
 #
-# NULL basis is treated as advertised: rows loaded before the basis was recorded
-# have no way to say, and assuming they were derived would empty the panel.
+# Unknown provenance is not evidence that a vendor named a fixed price.
 _REAL_ASKING_SQL = """
     asking_price >= 10000
-    AND COALESCE(asking_basis, '{advertised}') = '{advertised}'
+    AND asking_basis = '{advertised}'
     AND NOT COALESCE(cv_numeric > 0
              AND ABS(asking_price - cv_numeric) < 0.005 * cv_numeric, FALSE)
     AND NOT COALESCE(valuation_last_sold_value > 0
@@ -166,6 +166,8 @@ class TodayTopSignal(BaseModel):
     suburb: str | None
     property_type: str | None
     asking_price: float | None
+    asking_basis: str | None = None
+    listing_type: str | None = None
     market_value: float | None
     opportunity_score_pct: float | None
     is_underpriced: bool
@@ -179,6 +181,9 @@ class MarketPulse(BaseModel):
     median_predicted_dom: float | None
     listings_change: int | None  # change in customer-visible rows vs previous approved batch
     median_asking_change_pct: float | None  # median % change vs previous batch (paired)
+    asking_count: int = 0
+    predicted_days_count: int = 0
+    as_of: str | None = None
 
 
 class WeekChanges(BaseModel):
@@ -221,25 +226,23 @@ def _previous_batch_id(db: Session, batch_type: str, region: str, active_batch_i
     return b.id if b else None
 
 
+def _quoted_asking(p):
+    """A fixed vendor asking price, never a guide or model-derived price."""
+    if (p.asking_basis != ADVERTISED_BASIS or not p.asking_price or p.asking_price < 10000
+            or is_placeholder_price(p.asking_price, p.cv_numeric, p.valuation_last_sold_value)):
+        return None
+    return p.asking_price
+
+
 def _pulse_portable(db, batch_id: int):
-    """COUNT and the two medians, without any dialect-specific SQL.
-
-    Returns the DISCRETE median — the middle value actually present — which is
-    what PERCENTILE_DISC gives on Postgres, so the two paths agree instead of
-    differing by an averaged midpoint on even-sized sets.
-    """
-    total = db.execute(text(
-        "SELECT COUNT(*) FROM properties_for_sale "
-        "WHERE import_batch_id = :b AND " + _CLEAN_FS_SQL), {"b": batch_id}).scalar() or 0
-
-    def median(col: str):
-        rows = [r[0] for r in db.execute(text(
-            "SELECT " + col + " FROM properties_for_sale "
-            "WHERE import_batch_id = :b AND " + col + " IS NOT NULL AND " + _CLEAN_FS_SQL +
-            " ORDER BY " + col), {"b": batch_id}).fetchall()]
-        return rows[len(rows) // 2] if rows else None
-
-    return (total, median("asking_price"), median("predicted_days"))
+    """Standard arithmetic medians and their denominators on every database."""
+    rows = _hide_bad_data(db.query(PropertyForSale.asking_price, PropertyForSale.asking_basis,
+        PropertyForSale.cv_numeric, PropertyForSale.valuation_last_sold_value,
+        PropertyForSale.predicted_days)).filter(PropertyForSale.import_batch_id == batch_id).all()
+    asks = [a for r in rows if (a := _quoted_asking(r)) is not None]
+    days = [r.predicted_days for r in rows if r.predicted_days and r.predicted_days > 0]
+    return (len(rows), statistics.median(asks) if asks else None,
+            statistics.median(days) if days else None, len(asks), len(days))
 
 
 @router.get("/today", response_model=TodayBrief)
@@ -289,27 +292,9 @@ def today_brief(
         log.error(f"today brief: top signals failed: {e}\n{traceback.format_exc()}")
         top = []
 
-    # Current market pulse. PERCENTILE_DISC is much faster than CONT on large
-    # datasets — but it is Postgres-only syntax, and on SQLite the whole query
-    # failed with a bare syntax error that was caught and logged. Production runs
-    # Postgres so nothing looked broken, which is precisely the problem: the
-    # pulse could never be exercised by a test or seen in local development, so
-    # every change to it shipped unverified. The fallback computes the same two
-    # medians portably.
+    # One standard median definition and verified fixed-price cohort on every database.
     try:
-        if db.bind.dialect.name != "postgresql":
-            pulse_row = _pulse_portable(db, batch_id)
-        else:
-            pulse_row = db.execute(text(
-            """
-            SELECT
-                COUNT(*) AS total,
-                PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY asking_price) AS median_ask,
-                PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY predicted_days) AS median_dom
-            FROM properties_for_sale
-            WHERE import_batch_id = :b AND """ + _CLEAN_FS_SQL + """
-            """
-            ), {"b": batch_id}).fetchone()
+        pulse_row = _pulse_portable(db, batch_id)
     except Exception as e:
         log.warning(f"today brief: pulse query failed: {e}")
         pulse_row = None
@@ -327,17 +312,21 @@ def today_brief(
         # Diff vs previous batch — single FULL OUTER JOIN pass, PERCENTILE_DISC for speed
         try:
             if db.get_bind().dialect.name == "sqlite":
-                previous = dict(_hide_bad_data(db.query(PropertyForSale.slug_id, PropertyForSale.asking_price)).filter(PropertyForSale.import_batch_id == prev_id, PropertyForSale.slug_id.isnot(None)).all())
-                current = dict(_hide_bad_data(db.query(PropertyForSale.slug_id, PropertyForSale.asking_price)).filter(PropertyForSale.import_batch_id == batch_id, PropertyForSale.slug_id.isnot(None)).all())
+                def named_prices(bid):
+                    q = db.query(PropertyForSale.slug_id, PropertyForSale.asking_price, PropertyForSale.asking_basis,
+                        PropertyForSale.cv_numeric, PropertyForSale.valuation_last_sold_value)
+                    return {r.slug_id: _quoted_asking(r) for r in _hide_bad_data(q).filter(
+                        PropertyForSale.import_batch_id == bid, PropertyForSale.slug_id.isnot(None))}
+                previous, current = named_prices(prev_id), named_prices(batch_id)
                 shared = previous.keys() & current.keys()
                 changes = sorted((current[k]-previous[k])/previous[k] for k in shared if previous[k] and current[k] is not None)
-                diff = (len(current.keys()-previous.keys()), len(previous.keys()-current.keys()), len(shared), changes[(len(changes)-1)//2] if changes else None)
+                diff = (len(current.keys()-previous.keys()), len(previous.keys()-current.keys()), len(shared), statistics.median(changes) if changes else None)
             else:
                 diff = db.execute(text(
                     """
-                    WITH a AS (SELECT slug_id, asking_price FROM properties_for_sale
+                    WITH a AS (SELECT slug_id, CASE WHEN """ + _REAL_ASKING_SQL + """ THEN asking_price END AS asking_price FROM properties_for_sale
                                WHERE import_batch_id = :prev AND slug_id IS NOT NULL AND """ + _CLEAN_FS_SQL + """),
-                         b AS (SELECT slug_id, asking_price FROM properties_for_sale
+                         b AS (SELECT slug_id, CASE WHEN """ + _REAL_ASKING_SQL + """ THEN asking_price END AS asking_price FROM properties_for_sale
                                WHERE import_batch_id = :curr AND slug_id IS NOT NULL AND """ + _CLEAN_FS_SQL + """),
                          joined AS (
                            SELECT a.slug_id AS a_slug, b.slug_id AS b_slug,
@@ -348,7 +337,7 @@ def today_brief(
                         COUNT(*) FILTER (WHERE a_slug IS NULL AND b_slug IS NOT NULL) AS added,
                         COUNT(*) FILTER (WHERE a_slug IS NOT NULL AND b_slug IS NULL) AS removed,
                         COUNT(*) FILTER (WHERE a_slug IS NOT NULL AND b_slug IS NOT NULL) AS both,
-                        PERCENTILE_DISC(0.5) WITHIN GROUP (ORDER BY (pb - pa) / NULLIF(pa, 0))
+                        PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY (pb - pa) / NULLIF(pa, 0))
                           FILTER (WHERE pa IS NOT NULL AND pb IS NOT NULL) AS median_change
                     FROM joined
                     """
@@ -394,6 +383,9 @@ def today_brief(
         median_predicted_dom=float(pulse_row[2]) if pulse_row and pulse_row[2] is not None else None,
         listings_change=listings_change,
         median_asking_change_pct=median_change_pct,
+        asking_count=pulse_row[3] if pulse_row else 0,
+        predicted_days_count=pulse_row[4] if pulse_row else 0,
+        as_of=_nz_snapshot_date(db.get(ImportBatch,batch_id).published_at or db.get(ImportBatch,batch_id).created_at),
     )
 
     try:
@@ -401,6 +393,7 @@ def today_brief(
             TodayTopSignal(
                 id=t.id, address=t.address, suburb=t.suburb, property_type=t.property_type,
                 asking_price=t.asking_price,
+                asking_basis=t.asking_basis, listing_type=t.listing_type,
                 # "Est" — Ollie's value lives in fair_value, with market_value as a
                 # fallback for premium listings the fair_value pipeline suppresses.
                 market_value=t.fair_value if t.fair_value is not None else t.market_value,
@@ -511,6 +504,8 @@ class TrendPoint(BaseModel):
     median_asking: float | None
     median_market_value: float | None
     listing_count: int
+    asking_count: int = 0
+    valued_count: int = 0
 
 
 class SuburbTrend(BaseModel):
@@ -522,6 +517,7 @@ class SuburbTrend(BaseModel):
     sample_property_id: int | None = None
     listing_count: int | None = None
     median_asking_current: float | None = None
+    asking_count: int = 0
     # The same two series computed from OUR sold records rather than scraped off
     # a listing. Same shape, so the chart can take either. Null when there are
     # too few sales to draw, in which case the scraped series is all there is.
@@ -790,6 +786,16 @@ def _iso_date(v) -> str | None:
     return str(v)[:10]
 
 
+def _nz_snapshot_date(stamp) -> str | None:
+    if stamp is None:
+        return None
+    if isinstance(stamp, str):
+        stamp = datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.astimezone(ZoneInfo('Pacific/Auckland')).date().isoformat()
+
+
 def _trend_reach(raw: str | None) -> tuple[int, int]:
     """How far a scraped trend payload reaches: (latest year, number of points).
 
@@ -905,14 +911,15 @@ def suburb_trend(
         PropertyForSale.import_batch_id.in_(batch_ids),
         PropertyForSale.suburb.in_(spellings))).all()
     want = ptype.strip().lower() if isinstance(ptype, str) and ptype.strip() else None
-    dates = dict(db.query(ImportBatch.id, ImportBatch.created_at).filter(
-        ImportBatch.id.in_(batch_ids)).all())
+    dates = {bid: published or created for bid, created, published in
+        db.query(ImportBatch.id, ImportBatch.created_at, ImportBatch.published_at).filter(
+        ImportBatch.id.in_(batch_ids)).all()}
     per_batch: dict[int, dict] = {}
     for p in records:
         if want and canonical_type(p.property_type).lower() != want:
             continue
         batch_id, batch_date = p.import_batch_id, dates[p.import_batch_id]
-        asking, market = p.asking_price, p.market_value
+        asking, market = _quoted_asking(p), p.fair_value
         b = per_batch.setdefault(int(batch_id), {
             "date": batch_date, "asking": [], "market": [], "n": 0})
         b["n"] += 1
@@ -929,12 +936,13 @@ def suburb_trend(
             batch_id=bid,
             # created_at arrives as a datetime on Postgres and a string on
             # SQLite; take the date either way rather than assuming one.
-            batch_date=(_iso_date(b["date"]) or ""),
+            batch_date=(_nz_snapshot_date(b["date"]) or ""),
             median_asking=_med(b["asking"]),
             median_market_value=_med(b["market"]),
             listing_count=b["n"],
+            asking_count=len(b["asking"]), valued_count=len(b["market"]),
         )
-        for bid, b in sorted(per_batch.items(), key=lambda kv: str(kv[1]["date"]))
+        for bid, b in sorted(per_batch.items(), key=lambda kv: (str(kv[1]["date"]), kv[0]))
     ]
 
     # The scraped trend payloads occasionally carry a corrupted month — e.g. a
@@ -1013,6 +1021,7 @@ def suburb_trend(
         sample_property_id=sample_id,
         listing_count=listing_count,
         median_asking_current=median_asking_current,
+        asking_count=points[-1].asking_count if points else 0,
     )
 
 
@@ -1542,6 +1551,7 @@ class MarketPoint(BaseModel):
     median_value: float | None    # our own valuation, so you can see the gap move
     median_days_to_sell: float | None
     underpriced: int
+    price_count: int = 0
 
 
 class MarketHistory(BaseModel):
@@ -1563,7 +1573,7 @@ _MONTH_NAMES = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
 
 def _median_or_none(xs: list[float | None]) -> float | None:
     vals = sorted(float(x) for x in xs if x is not None)
-    return float(vals[len(vals) // 2]) if vals else None
+    return float(statistics.median(vals)) if vals else None
 
 
 def _listing_market_points(db: Session, region: str, limit: int) -> list[MarketPoint]:
@@ -1581,16 +1591,18 @@ def _listing_market_points(db: Session, region: str, limit: int) -> list[MarketP
         if not rows:
             continue
         stamp = (b.published_at or b.created_at)
-        day = stamp.date().isoformat() if stamp else ""
+        day = _nz_snapshot_date(stamp) or ""
         points.append(MarketPoint(
             batch_id=b.id,
             batch_date=day,
             label=day,
             listing_count=len(rows),
-            median_asking=_median_or_none([r.asking_price for r in rows if r.asking_price]),
+            median_asking=_median_or_none([a for r in rows if (a := _quoted_asking(r)) is not None]),
             median_value=_median_or_none([r.fair_value for r in rows if r.fair_value]),
             median_days_to_sell=_median_or_none([r.predicted_days for r in rows if r.predicted_days]),
-            underpriced=sum(1 for r in rows if r.is_underpriced),
+            underpriced=sum(1 for r in rows if r.is_underpriced and r.margin is not None
+                            and r.margin >= .075 and (r.comps_used or 0) >= 2),
+            price_count=sum(_quoted_asking(r) is not None for r in rows),
         ))
     return points
 
@@ -1644,6 +1656,7 @@ def _sold_market_points(db: Session, region: str, months: int) -> list[MarketPoi
             median_value=None,           # nothing to compare a settled sale against
             median_days_to_sell=_median_or_none([d for _, d in sales]),
             underpriced=0,
+            price_count=len(sales),
         ))
     return points
 

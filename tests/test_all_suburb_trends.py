@@ -35,7 +35,7 @@ def check_names(db,names):
             for kind,asking in [('House',1000000),('Apartment',500000)]:
                 db.add(PropertyForSale(import_batch_id=batch.id,region='Auckland',suburb=name.upper()+' ',
                     address=f'{kind} Test Road',property_type=kind,floor_area_m2=100,
-                    asking_price=asking,market_value=asking,is_held=False))
+                    asking_price=asking,asking_basis="advertised",market_value=asking,fair_value=asking,is_held=False))
     db.commit()
     from suburbs import canonical_suburb
     from collections import Counter

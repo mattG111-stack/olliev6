@@ -16,7 +16,7 @@ def test_medians_use_visible_listings_and_all_approved_sales(db_session):
         db.add(b); db.flush(); batches[name]=b
     for i, suburb in enumerate(['Remuera','REMUERA ',' Remuera','Remuera','Remuera']):
         db.add(PropertyForSale(import_batch_id=batches['live'].id, suburb=suburb,
-            property_type='House',floor_area_m2=100,beds=3,baths=2,asking_price=1000000+i*100000))
+            property_type='House',floor_area_m2=100,beds=3,baths=2,asking_basis="advertised",asking_price=1000000+i*100000))
     for extra in [{'is_held':True},{'link_dead_at':datetime.now()},{'asking_basis':'derived'}]:
         db.add(PropertyForSale(import_batch_id=batches['live'].id, suburb='Remuera',
             property_type='House',floor_area_m2=100,beds=3,baths=2,asking_price=9000000,**extra))
