@@ -14,7 +14,7 @@ def test_summary_matches_spellings_across_all_published_sold_batches(db_session)
             sale_price=price,cv_numeric=2000000,sold_date='2025-05-01',days_on_market=days,property_type='House'))
     for asking in [2100000,None]:
         db.add(PropertyForSale(import_batch_id=fs.id,region='Auckland',suburb='Remuera',address='1 Test Road',
-            floor_area_m2=180,property_type='House',is_held=False,asking_price=asking))
+            floor_area_m2=180,property_type='House',is_held=False,asking_basis="advertised",asking_price=asking))
     db.commit()
     s=suburb_stats('Remuera','Auckland',from_year=2025,to_year=2025,ptype=None,db=db)
     assert s.sold_count==2

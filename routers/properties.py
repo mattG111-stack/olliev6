@@ -793,13 +793,8 @@ def _method_bucket(raw: str | None) -> str | None:
     """
     v = (raw or "").strip().lower()
     if not v:
-        # No method recorded. Counted as private treaty for the same reason
-        # _method_label does: auction, tender and private treaty are effectively
-        # the whole universe, and the two that get recorded are the two that are
-        # publicly scheduled. Returning None here dropped the row from the panel
-        # entirely, which is why the newer export — carrying no method field at
-        # all — produced a suburb of nothing but auctions.
-        return "negotiation"
+        # Absence is not evidence of private treaty.
+        return None
     if "auction" in v:
         return "auction"
     # "treaty" and "private" matter as much as "negoti": the value this data
@@ -845,6 +840,8 @@ class MethodResult(BaseModel):
     # Against CV, both are measured off the same council benchmark.
     median_vs_cv: float | None = None       # median (sale / CV) − 1
     median_days: float | None = None
+    timing_sales: int = 0
+    cv_sales: int = 0
 
 
 class MonthPoint(BaseModel):
@@ -1043,6 +1040,13 @@ class SuburbStats(BaseModel):
     from_year: int | None = None
     to_year: int | None = None
     years_available: list[int] = []
+    analysis_window: str = "year"
+    period_start: str | None = None
+    period_end: str | None = None
+    timing_sales: int = 0
+    cv_sales: int = 0
+    asking_count: int = 0
+    method_unknown_sales: int = 0
 
 
 @router.get("/suburb-stats", response_model=SuburbStats)
@@ -1050,7 +1054,8 @@ def suburb_stats(suburb: str, region: str = "Auckland",
                  from_year: int | None = Query(None, ge=1900, le=2100),
                  to_year: int | None = Query(None, ge=1900, le=2100),
                  ptype: str | None = Query(None, max_length=32),
-                 db: Session = Depends(get_db)) -> SuburbStats:
+                 db: Session = Depends(get_db),
+                 analysis_window: str = Query("year", pattern="^(year|recent)$")) -> SuburbStats:
     """Suburb summary + empirical 'what moves value' effects, from sold data.
 
     `ptype` narrows every figure to one kind of home — House, Townhouse,
@@ -1065,6 +1070,8 @@ def suburb_stats(suburb: str, region: str = "Auckland",
     strings would quietly return a fraction of them.
     """
     name = suburb.strip()
+    from_year = from_year if isinstance(from_year, int) else None
+    to_year = to_year if isinstance(to_year, int) else None
     want = ptype.strip().lower() if isinstance(ptype, str) and ptype.strip() else None
     # Active listings + median asking (live feed only).
     fs_batch = _active_batch(db, "for_sale", region)
@@ -1078,7 +1085,10 @@ def suburb_stats(suburb: str, region: str = "Auckland",
         live_rows = fq.all()
         if want:
             live_rows = [p for p in live_rows if canonical_type(p.property_type).lower() == want]
-        asks = [p.asking_price for p in live_rows if p.asking_price]
+        from prior_price import ADVERTISED_BASIS, is_placeholder_price
+        asks = [p.asking_price for p in live_rows if p.asking_price and p.asking_price > 0
+                and p.asking_basis == ADVERTISED_BASIS
+                and not is_placeholder_price(p.asking_price, p.cv_numeric, p.valuation_last_sold_value)]
         active_listings = len(live_rows)
         median_asking = _median(asks)
 
@@ -1119,6 +1129,7 @@ def suburb_stats(suburb: str, region: str = "Auckland",
     # Exclude future records before choosing the default year or computing any
     # medians. Otherwise one future row selects an empty/fictional market year.
     rows = [r for r in rows if sold_year_month(r.sold_date) and not future_sale(r.sold_date)]
+    all_dated_rows = list(rows)
     years_available = sorted({ym[0] for r in rows
                               if (ym := sold_year_month(r.sold_date))}, reverse=True)
     newest_year = years_available[0] if years_available else None
@@ -1130,6 +1141,28 @@ def suburb_stats(suburb: str, region: str = "Auckland",
         rows = [r for r in rows
                 if (ym := sold_year_month(r.sold_date)) is None
                 or lo_year <= ym[0] <= hi_year]
+    trend_rows = list(rows)
+    period_start = f"{lo_year:04d}-01" if lo_year else None
+    period_end = max((_period(r.sold_date) for r in rows), default=None)
+    recent = analysis_window == "recent"
+    if recent:
+        # Choose one supported completed window for EVERY summary/method metric.
+        # The chart keeps its wider history so its preceding comparison survives.
+        from collections import defaultdict
+        now = datetime.now(timezone.utc).astimezone(NZ_TZ)
+        current = f"{now.year:04d}-{now.month:02d}"
+        periods = _months_range(_shift_period(current, MONTH_WINDOW - 1), current)
+        history = defaultdict(list)
+        for r in all_dated_rows:
+            if per := _period(r.sold_date):
+                history[per].append(r)
+        series = _month_series(history, periods, min_sales=MIN_MONTH_SALES)
+        last_recorded = max(history, default="")
+        supported = [p for p in series if p.month < current and p.month <= last_recorded and p.median_price is not None]
+        period_end = supported[-1].window_end if supported else _shift_period(current, 1)
+        period_start = supported[-1].window_start if supported else _shift_period(period_end, 2)
+        rows = [r for r in all_dated_rows if period_start <= _period(r.sold_date) <= period_end]
+        trend_rows = all_dated_rows
     prices = [r.sale_price for r in rows if r.sale_price]
     ppm2 = [r.sale_price / r.floor_area_m2 for r in rows if r.sale_price and r.floor_area_m2]
     days = [r.days_on_market for r in rows if r.days_on_market and r.days_on_market > 0]
@@ -1175,12 +1208,11 @@ def suburb_stats(suburb: str, region: str = "Auckland",
     from collections import defaultdict
     buckets: dict[str, list[PropertySold]] = defaultdict(list)
     for r in rows:
-        b = _method_bucket(r.sale_method)
-        if b:
-            buckets[b].append(r)
+        b = _method_bucket(r.sale_method) or "unknown"
+        buckets[b].append(r)
 
     by_method: list[MethodResult] = []
-    for m in ("auction", "negotiation", "tender", "deadline", "fixed"):
+    for m in ("auction", "negotiation", "tender", "deadline", "fixed", "unknown"):
         got = buckets.get(m) or []
         if not got:
             continue
@@ -1200,6 +1232,8 @@ def suburb_stats(suburb: str, region: str = "Auckland",
             median_vs_cv=(m_vs_cv - 1.0) if m_vs_cv else None,
             median_days=_median([r.days_on_market for r in got
                                  if r.days_on_market and r.days_on_market > 0]),
+            timing_sales=sum(bool(r.days_on_market and r.days_on_market > 0) for r in got),
+            cv_sales=sum(bool(r.sale_price and r.cv_numeric and ARMS_LENGTH_LO <= r.sale_price / r.cv_numeric <= ARMS_LENGTH_HI) for r in got),
         ))
 
     auction_edge_pp = None
@@ -1217,18 +1251,20 @@ def suburb_stats(suburb: str, region: str = "Auckland",
     # Which method actually does best here. Ranked on sale-vs-CV, not on price:
     # ranking on price would just crown whichever method the biggest houses use.
     judged = [x for x in by_method
-              if x.sales >= MIN_METHOD_SALES and x.median_vs_cv is not None]
+              if x.method != 'unknown' and x.cv_sales >= MIN_METHOD_SALES and x.median_vs_cv is not None]
     judged.sort(key=lambda x: x.median_vs_cv, reverse=True)
-    best_method = judged[0].method if judged else None
+    best_method = judged[0].method if len(judged) >= 2 else None
     best_edge_pp = ((judged[0].median_vs_cv - judged[1].median_vs_cv) * 100
                     if len(judged) >= 2 else None)
     if best_method is None and method_note is None:
         method_note = "not enough sales of any one method to judge"
+    if len(judged) < 2:
+        method_note = "Not enough recorded sales to compare at least two methods. Missing methods are not assumed."
 
     # ---- monthly series, so the direction of the market is visible ---------
     from collections import defaultdict
     by_month: dict[str, list] = defaultdict(list)
-    for r in rows:
+    for r in trend_rows:
         per = _period(r.sold_date)
         if per:
             by_month[per].append(r)
@@ -1277,27 +1313,8 @@ def suburb_stats(suburb: str, region: str = "Auckland",
         ))
 
     med_svc = _median(svc)
-    # DAYS TO SELL, FROM WHICHEVER SOURCE HAS ONE.
-    #
-    # The sold file's own column is preferred when it is populated — those are
-    # campaigns the portal measured. It is empty for most of the history, and
-    # the tile read "—" next to a sold count of 183, which is the shape of a
-    # broken screen rather than of a market with nothing to say about it.
-    #
-    # Falling back to what we watched ourselves: listings that appeared in our
-    # book and later stopped answering. Same suburb spellings, so the two
-    # figures describe the same place.
+    # Delisting is not proof of a sale and cannot fill a sold-duration statistic.
     median_days = _median(days)
-    if median_days is None:
-        seen = observed_days_to_sell(
-            db, region,
-            suburbs=_area_values(db, PropertyForSale, fs_batch, "suburb", name)
-                    if fs_batch else [name],
-            # The same narrowing the rest of the screen is under. A figure that
-            # ignored it would describe apartments on a page showing houses.
-            ptype=want)
-        if seen:
-            median_days = seen.median_days
     return SuburbStats(
         suburb=name, active_listings=active_listings, median_asking=median_asking,
         sold_count=len(prices), median_sold=median_sold, median_ppm2=_median(ppm2),
@@ -1310,6 +1327,10 @@ def suburb_stats(suburb: str, region: str = "Auckland",
         auction_edge_pp=auction_edge_pp, best_method=best_method,
         best_edge_pp=best_edge_pp, method_note=method_note,
         from_year=lo_year, to_year=hi_year, years_available=years_available,
+        analysis_window="recent" if recent else "year",
+        period_start=period_start, period_end=period_end,
+        timing_sales=len(days), cv_sales=len(svc), asking_count=len(asks) if fs_batch else 0,
+        method_unknown_sales=sum(_method_bucket(r.sale_method) is None for r in rows),
     )
 
 
@@ -2035,7 +2056,7 @@ def map_points(
     min_beds: int | None = Query(None, ge=0, le=20),
     district: str | None = None,
     search: str | None = None,
-    sold_months: int | None = Query(SOLD_MAP_MONTHS, ge=1, le=120),
+    sold_months: int | None = Query(SOLD_MAP_MONTHS, ge=0, le=120),
     limit: int = Query(20000, ge=1, le=30000),
     db: Session = Depends(get_db),
     ptype: str | None = Query(None, max_length=32),
@@ -2857,18 +2878,8 @@ NEGOTIATION_LABEL = "By negotiation"
 
 _METHOD_LABELS = {"A": "Auction", "P": NEGOTIATION_LABEL, "T": "Tender"}
 
-# A sale with no recorded method is counted as private treaty.
-#
-# Auction, tender and private treaty are effectively the whole universe of ways
-# a house changes hands here, and the two that get recorded are the two that are
-# publicly scheduled — so an unlabelled sale is overwhelmingly likely to be a
-# negotiated one. The newer export carries no method field at all, which would
-# otherwise send every row it loads to "Unknown" and out of the table.
-#
-# It remains an INFERENCE, and it moves a number people negotiate against, so
-# the count of inferred rows is reported alongside (MethodMixCoverage.inferred)
-# rather than folded in silently.
-_UNRECORDED_METHOD = NEGOTIATION_LABEL
+# Unrecorded methods stay unknown; do not infer how an unlabelled sale occurred.
+_UNRECORDED_METHOD = "Not recorded"
 
 
 def _method_label(raw: str | None) -> str:
